@@ -22,7 +22,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const defaultWealthHistory = { items: [], realMoney: 0 };
     if(!localStorage.getItem('wealth_data_v1')) { localStorage.setItem('wealth_data_v1', JSON.stringify(defaultWealthHistory)); }
     let wealthData = JSON.parse(localStorage.getItem('wealth_data_v1'));
-    let aiTradeData = JSON.parse(localStorage.getItem('ai_trade_data_v1')) || {};
+    let aiTradeData = {}; // selalu dari cloud (dulu dari salinan browser yang bisa basi)
+    localStorage.removeItem('ai_trade_data_v1');
     let aiModalAwal = parseFloat(localStorage.getItem('ai_modal_awal')) || 2500000;
     // Tanggal "berdiri sendiri" modal (YYYY-MM-DD) - kalau keisi, trade SEBELUM tanggal ini gak ikut
     // dihitung ke Equity Awal/Akhir (tapi histori kalender/detailnya tetap ke-simpen & bisa dilihat lagi).
@@ -83,10 +84,10 @@ document.addEventListener("DOMContentLoaded", () => {
         if (key === 'expense_data_v1' || key === 'wealth_data_v1') {
             clearTimeout(pushTimerFinance);
             pushTimerFinance = setTimeout(pushFinanceToCloud, 800);
-        } else if (key === 'ai_trade_data_v1' || key === 'ai_modal_awal' || key === 'ai_modal_reset_at' || key === 'ai_modal_before_reset' || key === 'ai_settings_v1' || key === 'ai_bot_control_v1') {
+        } else if (key === 'ai_modal_awal' || key === 'ai_modal_reset_at' || key === 'ai_modal_before_reset' || key === 'ai_settings_v1' || key === 'ai_bot_control_v1') {
             clearTimeout(pushTimerAi);
             pushTimerAi = setTimeout(pushAiToCloud, 800);
-        } else {
+        } else if (key !== 'ai_trade_data_v1') {
             clearTimeout(pushTimerPublic);
             pushTimerPublic = setTimeout(pushPublicToCloud, 800);
         }
@@ -100,12 +101,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     function pushAiToCloud() {
         if (!auth.currentUser) return Promise.resolve();
-        // PENTING: .set() ini TANPA merge (biar fitur "Reset Data" yang nge-kosongin aiTradeData={} tetap
-        // beneran ke-kosongin di server). currencyInstruments SENGAJA gak disertain lagi di sini (Fase 2
-        // Firestore egress fix, 2026-09) - data 5 pair currency sekarang di dokumen sendiri-sendiri
-        // (appData/{uid}/currencyPairs/<PAIR>), gak nempel di dokumen Gold ini lagi, jadi gak perlu
-        // ikut ke-broadcast ulang tiap kali Gold nyimpen data.
-        return db.collection('appData').doc(auth.currentUser.uid).set({ aiTradeData, aiModalAwal, aiModalResetAt, aiModalBeforeReset, aiSettings, botControl })
+        // Riwayat trade (aiTradeData) CUMA ditulis bot. mergeFields = field di daftar ini diganti utuh, field lain
+        // di dokumen (aiTradeData, aiArchiveSummary, ictState) gak disentuh - salinan browser yang basi gak bisa menimpa.
+        return db.collection('appData').doc(auth.currentUser.uid)
+            .set({ aiModalAwal, aiModalResetAt, aiModalBeforeReset, aiSettings, botControl },
+                { mergeFields: ['aiModalAwal', 'aiModalResetAt', 'aiModalBeforeReset', 'aiSettings', 'botControl'] })
             .catch(err => { console.error('Gagal sync data AI ke cloud:', err); throw err; });
     }
 
@@ -140,17 +140,49 @@ document.addEventListener("DOMContentLoaded", () => {
         }, err => console.error('Gagal ambil data publik dari cloud:', err));
     }
 
+    // Trade lama dipindah bot ke subkoleksi tradeArchive/<YYYY-MM>. Dimuat sekali (bukan listener), dimuat ulang
+    // cuma kalau aiArchiveSummary berubah (artinya bot baru saja mengarsip). Data aktif menang kalau tanggal sama.
+    let tradeArchive = {}, tradeArchiveVersion = {};
+    const withArchive = (key, active) => Object.assign({}, tradeArchive[key] || {}, active || {});
+
+    function syncTradeArchive(key, docRef, summary) {
+        const version = JSON.stringify(summary || null);
+        if (tradeArchiveVersion[key] === version) return;
+        tradeArchiveVersion[key] = version;
+        if (!summary) { tradeArchive[key] = {}; return; }
+        docRef.collection('tradeArchive').get().then(snap => {
+            const all = {};
+            snap.forEach(m => Object.assign(all, m.data().aiTradeData || {}));
+            tradeArchive[key] = all;
+            if (key === 'Gold') aiTradeData = withArchive(key, aiTradeData);
+            else if (currencyInstruments[key]) currencyInstruments[key].aiTradeData = withArchive(key, currencyInstruments[key].aiTradeData);
+            rerenderActiveSection();
+        }).catch(err => {
+            delete tradeArchiveVersion[key];
+            console.error(`Gagal ambil arsip ${key}:`, err);
+        });
+    }
+
+    // Reset Data = satu-satunya saat browser menyentuh riwayat: kosongkan data aktif DAN arsipnya.
+    function resetTradeHistory(key, docRef) {
+        return docRef.collection('tradeArchive').get()
+            .then(snap => Promise.all(snap.docs.map(m => m.ref.delete())))
+            .then(() => docRef.update({ aiTradeData: {}, aiArchiveSummary: firebase.firestore.FieldValue.delete() }))
+            .then(() => { tradeArchive[key] = {}; delete tradeArchiveVersion[key]; });
+    }
+
     function attachPrivateListener(uid) {
         if (privateUnsub) privateUnsub();
         privateUnsub = db.collection('appData').doc(uid).onSnapshot(doc => {
             if (doc.exists) {
                 const d = doc.data();
-                aiTradeData = d.aiTradeData || {}; aiModalAwal = d.aiModalAwal || 2500000;
+                syncTradeArchive('Gold', doc.ref, d.aiArchiveSummary);
+                aiTradeData = withArchive('Gold', d.aiTradeData); aiModalAwal = d.aiModalAwal || 2500000;
                 aiModalResetAt = d.aiModalResetAt || null;
                 aiModalBeforeReset = d.aiModalBeforeReset || null;
                 aiSettings = d.aiSettings || defaultAiSettings;
                 botControl = d.botControl || {};
-                localStorage.setItem('ai_trade_data_v1', JSON.stringify(aiTradeData)); localStorage.setItem('ai_modal_awal', aiModalAwal);
+                localStorage.setItem('ai_modal_awal', aiModalAwal);
                 localStorage.setItem('ai_modal_reset_at', JSON.stringify(aiModalResetAt));
                 localStorage.setItem('ai_modal_before_reset', JSON.stringify(aiModalBeforeReset));
                 localStorage.setItem('ai_settings_v1', JSON.stringify(aiSettings));
@@ -170,7 +202,10 @@ document.addEventListener("DOMContentLoaded", () => {
         detachCurrencyListeners();
         currencyUnsubs = CURRENCY_PAIRS.map(pairKey =>
             db.collection('appData').doc(uid).collection('currencyPairs').doc(pairKey).onSnapshot(doc => {
-                currencyInstruments[pairKey] = doc.exists ? (doc.data() || {}) : {};
+                const inst = doc.exists ? (doc.data() || {}) : {};
+                syncTradeArchive(pairKey, doc.ref, inst.aiArchiveSummary);
+                inst.aiTradeData = withArchive(pairKey, inst.aiTradeData);
+                currencyInstruments[pairKey] = inst;
                 rerenderActiveSection();
             }, err => console.error(`Gagal ambil data currencyPairs/${pairKey} dari cloud:`, err))
         );
@@ -1994,10 +2029,11 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById('btn-confirm-ai-reset').onclick = () => {
         const reason = document.getElementById('ai-reset-reason').value.trim();
         if (!reason) { document.getElementById('ai-reset-reason-error').style.display = 'block'; return; }
+        if (!auth.currentUser) { alert('Login dulu.'); return; }
         logAiTick('manual_reset', reason);
-        aiTradeData = {};
-        saveData('ai_trade_data_v1', aiTradeData);
-        renderAiCalendar();
+        resetTradeHistory('Gold', db.collection('appData').doc(auth.currentUser.uid))
+            .then(() => { aiTradeData = {}; renderAiCalendar(); })
+            .catch(err => alert('Gagal reset: ' + err.message));
         document.getElementById('ai-reset-modal').style.display = 'none';
     };
 
@@ -3919,7 +3955,7 @@ document.addEventListener("DOMContentLoaded", () => {
         db.collection('appData').doc(auth.currentUser.uid).collection('ai_tick_log')
             .add({ time: new Date().toISOString(), outcome: 'manual_reset', detail: reason, source: `browser_${pairKey}` })
             .catch(err => console.error('Gagal catat log reset:', err));
-        db.collection('appData').doc(auth.currentUser.uid).collection('currencyPairs').doc(pairKey).set({ aiTradeData: {} }, { merge: true })
+        resetTradeHistory(pairKey, db.collection('appData').doc(auth.currentUser.uid).collection('currencyPairs').doc(pairKey))
             .then(() => {
                 document.getElementById('cur-reset-modal').style.display = 'none';
                 alert(`Data simulasi ${pairKey} direset. Pair lain & Gold gak kesenggol.`);

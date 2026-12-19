@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 
 from ai_trading_core import (
     cfg, AI_MASTER_DEFAULTS, AI_RISK_ALERT_THROTTLE_MINUTES, apply_master_settings, fmt_price,
-    fetch_candles, get_today_pl, get_current_week_pl, get_current_month_pl, get_all_time_pl, format_rupiah,
+    fetch_candles, get_today_pl, get_current_week_pl, get_current_month_pl, get_all_time_pl, archive_old_trades, format_rupiah,
     find_open_ai_trade_for_group, METHOD_GROUPS, signal_type_label, compute_ai_suggestion, auto_open_ai_position,
     check_mt5_connection, mt5_account_status, record_tick_sample,
     mt5_tick_ok, mt5_reconnect_if_stuck,
@@ -270,7 +270,7 @@ def send_periodic_summary(ai_trade_data, tick):
     month_pl, month_n = get_current_month_pl(ai_trade_data)
     send_telegram(f"📆 <b>P/L Bulan Ini ({cfg.SYMBOL_LABEL})</b>\n\n{format_rupiah(month_pl)} dari {month_n} entry closed.")
 
-    all_pl, all_n = get_all_time_pl(ai_trade_data)
+    all_pl, all_n = get_all_time_pl(ai_trade_data, get_doc_cache().get('aiArchiveSummary'))
     send_telegram(f"📊 <b>P/L Keseluruhan</b>\n\n{format_rupiah(all_pl)} dari {all_n} entry closed.")
 
 
@@ -481,6 +481,8 @@ def run_slow_tick():
     bot_control = data.get('botControl') or {}
     news_info = get_cached_news(now)
 
+    maybe_archive(data, ai_trade_data, now)
+
     if not market_open:
         log("Market tutup (weekend), skip.")
         log_ai_tick('market_closed', 'Weekend, market tutup.')
@@ -580,6 +582,25 @@ def run_slow_tick():
             merge=True,
         )
         log_ai_tick('entry_opened_m2', 'Entry Metode 2 (ICT) berhasil dibuka.')
+
+
+_last_archive_day = None
+
+
+def maybe_archive(data, ai_trade_data, now):
+    # Sekali sehari, HANYA kalau field aiArchiveEnabled di dokumen instrumen ini true (saklar pasang bertahap).
+    global _last_archive_day
+    if not data.get('aiArchiveEnabled') or _last_archive_day == now.date():
+        return
+    _last_archive_day = now.date()
+    try:
+        moved = archive_old_trades(doc_ref, ai_trade_data, now)
+        if moved:
+            log(f"Arsip riwayat: {moved} trade lama dipindah.")
+            send_telegram(f"🗄️ Arsip riwayat: {moved} trade lama dipindah.")
+    except Exception as e:
+        log(f"Arsip riwayat gagal (data tetap aman di dokumen utama): {e}")
+        send_telegram(f"⚠️ Arsip riwayat gagal, data tetap utuh: {str(e)[:200]}")
 
 
 def main():

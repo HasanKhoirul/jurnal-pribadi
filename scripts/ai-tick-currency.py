@@ -28,7 +28,7 @@ from dotenv import load_dotenv
 
 from ai_trading_core import (
     cfg, AI_MASTER_DEFAULTS, AI_RISK_ALERT_THROTTLE_MINUTES, apply_master_settings, fmt_price,
-    fetch_candles, get_today_pl, get_current_week_pl, get_current_month_pl, get_all_time_pl, format_rupiah,
+    fetch_candles, get_today_pl, get_current_week_pl, get_current_month_pl, get_all_time_pl, archive_old_trades, format_rupiah,
     find_open_ai_trade_for_group, METHOD_GROUPS, signal_type_label, compute_ai_suggestion, auto_open_ai_position,
     check_mt5_connection, mt5_account_status, record_tick_sample,
     mt5_tick_ok, mt5_reconnect_if_stuck,
@@ -294,7 +294,7 @@ def send_periodic_summary(ai_trade_data, tick):
     month_pl, month_n = get_current_month_pl(ai_trade_data)
     send_telegram(f"📆 <b>P/L Bulan Ini ({PAIR})</b>\n\n{format_rupiah(month_pl)} dari {month_n} entry closed.")
 
-    all_pl, all_n = get_all_time_pl(ai_trade_data)
+    all_pl, all_n = get_all_time_pl(ai_trade_data, get_doc_cache().get('aiArchiveSummary'))
     send_telegram(f"📊 <b>P/L Keseluruhan ({PAIR})</b>\n\n{format_rupiah(all_pl)} dari {all_n} entry closed.")
 
     send_telegram(f"➖➖➖➖➖ Selesai {PAIR} ➖➖➖➖➖")
@@ -308,8 +308,8 @@ def send_periodic_summary(ai_trade_data, tick):
 # dari hilangnya listening 24/7 ke data 5 instrumen lain.
 # Floating P/L posisi terbuka SENGAJA gak digabung di sini - itu butuh harga live tiap instrumen
 # (bid/ask MT5 masing2 simbol), yang cuma dipunya proses instrumen itu sendiri.
-def send_combined_summary(gold_trade_data, currency_trade_data_by_pair):
-    def totals(trade_data_list):
+def send_combined_summary(gold_trade_data, currency_trade_data_by_pair, gold_archive, currency_archives):
+    def totals(trade_data_list, archives):
         today_pl = today_n = week_pl = week_n = month_pl = month_n = all_pl = all_n = 0
         for td in trade_data_list:
             t, n = get_today_pl(td)
@@ -324,10 +324,14 @@ def send_combined_summary(gold_trade_data, currency_trade_data_by_pair):
             t, n = get_all_time_pl(td)
             all_pl += t
             all_n += n
+        for summary in archives:  # trade yang sudah diarsip (cuma ngaruh ke angka 'Keseluruhan')
+            t, n = get_all_time_pl({}, summary)
+            all_pl += t
+            all_n += n
         return today_pl, today_n, week_pl, week_n, month_pl, month_n, all_pl, all_n
 
     currency_list = list(currency_trade_data_by_pair.values())
-    c_today_pl, c_today_n, c_week_pl, c_week_n, c_month_pl, c_month_n, c_all_pl, c_all_n = totals(currency_list)
+    c_today_pl, c_today_n, c_week_pl, c_week_n, c_month_pl, c_month_n, c_all_pl, c_all_n = totals(currency_list, currency_archives)
     send_telegram(
         f"📊 <b>Total 5 Currency</b>\n\n"
         f"📅 Hari Ini: {format_rupiah(c_today_pl)} ({c_today_n} entry)\n"
@@ -336,7 +340,7 @@ def send_combined_summary(gold_trade_data, currency_trade_data_by_pair):
         f"📈 Keseluruhan: {format_rupiah(c_all_pl)} ({c_all_n} entry)"
     )
 
-    g_today_pl, g_today_n, g_week_pl, g_week_n, g_month_pl, g_month_n, g_all_pl, g_all_n = totals([gold_trade_data] + currency_list)
+    g_today_pl, g_today_n, g_week_pl, g_week_n, g_month_pl, g_month_n, g_all_pl, g_all_n = totals([gold_trade_data] + currency_list, [gold_archive] + currency_archives)
     send_telegram(
         f"🌍 <b>Total Keseluruhan (Gold + 5 Currency)</b>\n\n"
         f"📅 Hari Ini: {format_rupiah(g_today_pl)} ({g_today_n} entry)\n"
@@ -366,11 +370,13 @@ def fetch_combined_snapshot():
     # nyaris nol. Gold dari root doc, 4 pair lain dari subcollection currencyPairs (query 1x, bukan
     # 4x get() terpisah).
     gold_snap = doc_ref.get()
-    gold_trade_data = (gold_snap.to_dict() or {}).get('aiTradeData', {}) if gold_snap.exists else {}
-    currency_by_pair = {}
+    gold = (gold_snap.to_dict() or {}) if gold_snap.exists else {}
+    currency_by_pair, currency_archives = {}, []
     for pair_snap in doc_ref.collection(CURRENCY_PAIRS_SUBCOLLECTION).stream():
-        currency_by_pair[pair_snap.id] = (pair_snap.to_dict() or {}).get('aiTradeData', {})
-    return gold_trade_data, currency_by_pair
+        pair = pair_snap.to_dict() or {}
+        currency_by_pair[pair_snap.id] = pair.get('aiTradeData', {})
+        currency_archives.append(pair.get('aiArchiveSummary'))
+    return gold.get('aiTradeData', {}), currency_by_pair, gold.get('aiArchiveSummary'), currency_archives
 
 
 def maybe_send_summary(ai_trade_data, bot_control, tick, now):
@@ -406,8 +412,7 @@ def maybe_send_summary(ai_trade_data, bot_control, tick, now):
                 time.sleep(PAIR_INDEX * SUMMARY_STAGGER_SECONDS)
             send_periodic_summary(trade_data_snapshot, tick)
             if is_last_pair:
-                gold_trade_data, currency_by_pair = fetch_combined_snapshot()
-                send_combined_summary(gold_trade_data, currency_by_pair)
+                send_combined_summary(*fetch_combined_snapshot())
             instrument_doc_ref.set({'botControl': {'summaryRequested': False, 'lastSummaryAt': datetime.now(timezone.utc).isoformat()}}, merge=True)
             log_ai_tick('summary', 'Summary terkirim' + (' (manual)' if manual else ' (terjadwal)'))
         except Exception as e:
@@ -579,6 +584,8 @@ def run_slow_tick():
     bot_control = inst.get('botControl') or {}
     news_info = get_cached_news(now)
 
+    maybe_archive(inst, ai_trade_data, now)
+
     if not market_open:
         log("Market tutup (weekend), skip.")
         log_ai_tick('market_closed', 'Weekend, market tutup.')
@@ -676,6 +683,25 @@ def run_slow_tick():
             merge=True,
         )
         log_ai_tick('entry_opened_m2', 'Entry Metode 2 (ICT) berhasil dibuka.')
+
+
+_last_archive_day = None
+
+
+def maybe_archive(inst, ai_trade_data, now):
+    # Sekali sehari, HANYA kalau field aiArchiveEnabled di dokumen instrumen ini true (saklar pasang bertahap).
+    global _last_archive_day
+    if not inst.get('aiArchiveEnabled') or _last_archive_day == now.date():
+        return
+    _last_archive_day = now.date()
+    try:
+        moved = archive_old_trades(instrument_doc_ref, ai_trade_data, now)
+        if moved:
+            log(f"Arsip riwayat: {moved} trade lama dipindah.")
+            send_telegram(f"🗄️ Arsip riwayat: {moved} trade lama dipindah.")
+    except Exception as e:
+        log(f"Arsip riwayat gagal (data tetap aman di dokumen utama): {e}")
+        send_telegram(f"⚠️ Arsip riwayat gagal, data tetap utuh: {str(e)[:200]}")
 
 
 def main():

@@ -224,3 +224,12 @@ Nilai di tabel ini cuma **default** — semuanya (kecuali `AI_PIP_SIZE`) bisa di
 - Ketiga file di atas **harus selalu identik logic-nya untuk Metode 1** (trend_following/rsi_reversal) — kalau ada perubahan, wajib di-mirror ke keduanya (script.js & ai-tick.mjs). **Pengecualian: Metode 2 (ICT/SMC liquidity sweep) & modul Currency CUMA ada di sisi Python (VPS)** — gak di-mirror ke `script.js`/`ai-tick.mjs` (keputusan scope sengaja, biar gak ada banyak implementasi state-machine stateful yang harus identik presisi di banyak bahasa/proses). Kalau VPS mati, Metode 2 & Currency otomatis berhenti sementara; Metode 1 Gold tetap jalan lewat fallback GitHub Actions.
 - **[scripts/ai_trading_core.py](scripts/ai_trading_core.py)** — logic symbol-agnostic (indikator, Metode 1, Metode 2 ICT, manajemen posisi), di-import bareng oleh `ai-tick.py` (Gold) & `ai-tick-currency.py` (Currency) — SATU sumber kebenaran, bugfix cukup 1x edit + restart semua proses yang makai.
 - **[scripts/ai-tick-currency.py](scripts/ai-tick-currency.py)** — runner parameterized modul Currency, 1 proses per pair (`py -3.10 ai-tick-currency.py <PAIR>`), baca/tulis ke `currencyInstruments.<PAIR>.*`.
+
+## Arsip riwayat trade (2026-12)
+
+Dokumen instrumen (`appData/{uid}` untuk Gold, `appData/{uid}/currencyPairs/{PAIR}` untuk pair) hanya menyimpan trade 35 hari terakhir.
+
+- Subkoleksi `<dokumen instrumen>/tradeArchive/{YYYY-MM}`: `{ aiTradeData: { "YYYY-MM-DD": [trade] } }` - ditulis bot, dibaca web sekali (bukan listener).
+- `aiArchiveSummary`: `{ "YYYY-MM": { pl, count } }` di dokumen instrumen - dipakai bot untuk total "Keseluruhan".
+- `aiArchiveEnabled`: boolean - saklar per instrumen; bot mengarsip 1x sehari hanya kalau `true`.
+- Web TIDAK menulis `aiTradeData` (kecuali mengosongkannya lewat Reset Data, sekaligus menghapus arsip).

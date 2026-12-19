@@ -690,13 +690,59 @@ def get_current_month_pl(ai_trade_data):
     return total, count
 
 
-def get_all_time_pl(ai_trade_data):
+def get_all_time_pl(ai_trade_data, archive_summary=None):
     total, count = 0.0, 0
     for trades in ai_trade_data.values():
         t, c = _sum_closed_pl(trades)
         total += t
         count += c
+    for month in (archive_summary or {}).values():
+        total += float(month.get('pl', 0) or 0)
+        count += int(month.get('count', 0) or 0)
     return total, count
+
+
+# ---------- Arsip riwayat trade (batas 1 MiB per dokumen Firestore & egress) ----------
+# Trade lama dipindah ke subkoleksi <dokumen instrumen>/tradeArchive/<YYYY-MM>. Urutannya SALIN -> BACA ULANG
+# & COCOKKAN -> baru HAPUS dari dokumen aktif. Gagal di tengah = data tetap di dokumen aktif, aman diulang.
+ARCHIVE_KEEP_DAYS = 35
+ARCHIVE_SUBCOLLECTION = 'tradeArchive'
+
+
+def plan_archive(ai_trade_data, now, keep_days):
+    # {bulan: {tanggal: [trade]}} - tanggal yang masih punya trade open / belum beres di broker dilewati.
+    cutoff = (now + timedelta(hours=7) - timedelta(days=keep_days)).strftime('%Y-%m-%d')
+    plan = {}
+    for date_str, trades in ai_trade_data.items():
+        if date_str >= cutoff:
+            continue
+        if any(t.get('status') != 'closed' or _needs_broker_sync(t) for t in trades):
+            continue
+        plan.setdefault(date_str[:7], {})[date_str] = trades
+    return plan
+
+
+def archive_old_trades(doc_ref, ai_trade_data, now):
+    # Return jumlah trade yang dipindah. ai_trade_data ikut dipangkas di memori, biar tulisan bot
+    # berikutnya (merge) gak menghidupkan lagi tanggal yang sudah dihapus.
+    from google.cloud.firestore_v1 import DELETE_FIELD
+    from google.cloud.firestore_v1.field_path import FieldPath
+
+    plan = plan_archive(ai_trade_data, now, max(ARCHIVE_KEEP_DAYS, int(cfg.AI_WINRATE_LOOKBACK_DAYS) + 7))
+    moved = 0
+    for month, dates in sorted(plan.items()):
+        arch_ref = doc_ref.collection(ARCHIVE_SUBCOLLECTION).document(month)
+        arch_ref.set({'aiTradeData': dates}, merge=True)
+        saved = (arch_ref.get().to_dict() or {}).get('aiTradeData', {})
+        if any(saved.get(d) != trades for d, trades in dates.items()):
+            raise RuntimeError(f"Arsip {month} gak cocok dengan aslinya, penghapusan dibatalkan.")
+        total, count = get_all_time_pl(saved)
+        update = {FieldPath('aiTradeData', d).to_api_repr(): DELETE_FIELD for d in dates}
+        update[FieldPath('aiArchiveSummary', month).to_api_repr()] = {'pl': total, 'count': count}
+        doc_ref.update(update)  # satu operasi: hapus tanggal lama + catat ringkasannya
+        for d in dates:
+            moved += len(ai_trade_data.pop(d))
+    return moved
 
 
 def compute_floating_pl(ai_trade_data, bid, ask, live_kurs):
