@@ -29,6 +29,7 @@ from ai_trading_core import (
     fetch_candles, get_today_pl, get_current_week_pl, get_current_month_pl, get_all_time_pl, format_rupiah,
     find_open_ai_trade_for_group, METHOD_GROUPS, signal_type_label, compute_ai_suggestion, auto_open_ai_position,
     check_mt5_connection, mt5_account_status, record_tick_sample,
+    mt5_tick_ok, mt5_reconnect_if_stuck,
     check_and_close_position_tick, force_close_all_layers_at_market, run_ict_state_machine,
     ICT_STATE_DEFAULT, exit_price_for, calc_layer_pl_usc, usc_to_rupiah,
     fetch_active_high_impact_news, fetch_live_kurs_idr, is_market_open,
@@ -366,7 +367,13 @@ def run_fast_tick():
     tick = mt5.symbol_info_tick(SYMBOL)
     if tick is None:
         log(f"Gagal ambil tick MT5: {mt5.last_error()}")
+        # Tombol Restart di web harus tetap kebaca walau tick gagal.
+        if (get_doc_cache().get('botControl') or {}).get('restartRequested'):
+            handle_restart_request()
+            return
+        mt5_reconnect_if_stuck(now, _init_kwargs)
         return
+    mt5_tick_ok()
     record_tick_sample(tick, now)
 
     _fast_tick_count += 1

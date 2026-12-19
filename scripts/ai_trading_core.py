@@ -322,6 +322,41 @@ def check_mt5_connection(now, send_alert):
     return st
 
 
+# Sambung ulang ke MT5 (2026-12): kalau terminal MT5 direstart (mis. LiveUpdate), koneksi IPC lama mati
+# ("IPC send failed") dan gak pulih sendiri. initialize() cuma dipanggil sekali di awal, jadi harus diulang.
+MT5_RECONNECT_AFTER = timedelta(seconds=60)   # tick gagal terus selama ini baru coba sambung ulang
+MT5_RECONNECT_EVERY = timedelta(seconds=60)   # jeda antar percobaan
+MT5_RECONNECT_TIMEOUT_MS = 30000
+_tick_fail_since = None
+_last_reconnect_at = None
+
+
+def mt5_tick_ok():
+    global _tick_fail_since, _last_reconnect_at
+    _tick_fail_since = None
+    _last_reconnect_at = None
+
+
+def mt5_reconnect_if_stuck(now, init_kwargs):
+    # Dipanggil host tiap kali ambil tick gagal. Return True kalau barusan berhasil sambung ulang.
+    global _tick_fail_since, _last_reconnect_at
+    if _tick_fail_since is None:
+        _tick_fail_since = now
+    if now - _tick_fail_since < MT5_RECONNECT_AFTER:
+        return False
+    if _last_reconnect_at is not None and now - _last_reconnect_at < MT5_RECONNECT_EVERY:
+        return False
+    _last_reconnect_at = now
+    cfg.log_fn("Tick gagal terus, coba sambung ulang ke MT5...")
+    mt5.shutdown()
+    if not mt5.initialize(**dict(init_kwargs, timeout=MT5_RECONNECT_TIMEOUT_MS)):
+        cfg.log_fn(f"Sambung ulang gagal: {mt5.last_error()}. Dicoba lagi nanti.")
+        return False
+    mt5.symbol_select(cfg.SYMBOL, True)
+    cfg.log_fn("Sambung ulang ke MT5 berhasil.")
+    return True
+
+
 def mt5_entry_block_reason():
     # MT5_EXPECTED_MODE (demo/real) & MT5_LOGIN di .env. Kosong = gak dicek (perilaku lama).
     st = mt5_account_status()
